@@ -888,8 +888,29 @@ oo::class create ::dock::DockWidget {
         format %dx%d+%d+%d $w $h [expr {$x - $w / 2}] [expr {$y - 10}]
     }
 
+    # On X11 an override-redirect window made with 'wm manage' loses the
+    # geometry given before it is first mapped, and shows up below the main
+    # window instead.  Give the geometry again once it is mapped.  seen is the
+    # wrong geometry found the first time: when the window has moved away
+    # from it (the user moved it), leave the window alone.
+    method _fixGeom {geom seen n} {
+        if {!$Floating || $n <= 0} return
+        if {![winfo ismapped $W]} {
+            after 20 [list catch [list $Self _fixGeom $geom $seen [incr n -1]]]
+            return
+        }
+        set cur [wm geometry $W]
+        if {![regexp {^(\d+x\d+)?([+-]-?\d+[+-]-?\d+)$} $geom -> size pos]} return
+        regexp {^(\d+x\d+)([+-]-?\d+[+-]-?\d+)$} $cur -> csize cpos
+        if {$cpos eq $pos && ($size eq "" || $csize eq $size)} return
+        if {$seen ne "" && $cur ne $seen} return
+        wm geometry $W $geom
+        after 20 [list catch [list $Self _fixGeom $geom $cur [incr n -1]]]
+    }
+
     # Turn the (unmanaged) dock frame into a floating toplevel.
-    method _toToplevel {geom} {
+    # fixgeom 0 is for a live drag, which moves the window itself.
+    method _toToplevel {geom {fixgeom 1}} {
         if {$Floating} {
             if {$geom ne ""} {wm geometry $W $geom}
             return
@@ -914,6 +935,10 @@ oo::class create ::dock::DockWidget {
         if {!$Hidden} {
             wm deiconify $W
             raise $W
+            if {$fixgeom && [my _floatStyle] eq "custom"
+                    && [tk windowingsystem] eq "x11"} {
+                after 20 [list catch [list $Self _fixGeom $geom {} 10]]
+            }
         }
         my _placeBack
         my _titleCallback floating
@@ -2315,7 +2340,7 @@ oo::class create ::dock::MainWindow {
                 set Frozen 1
                 my _forgetFromContainer $dock
                 $dock _toToplevel [format %dx%d+%d+%d $w $h \
-                    [expr {$X - $ox}] [expr {$Y - [dict get $Drag offy]}]]
+                    [expr {$X - $ox}] [expr {$Y - [dict get $Drag offy]}]] 0
                 dict set Drag live 1
                 dict set Drag needRebuild 1
             } else {
