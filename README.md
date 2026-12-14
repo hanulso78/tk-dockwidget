@@ -208,3 +208,7 @@ While a splitter is dragged, pending redraws are finished after each step before
 ## Acknowledgements
 
 The dock behaviour follows Qt's dock widgets, and some ideas come from `mtipanemgr.itk` in Brian S. Griffin's mtiwidgets.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
