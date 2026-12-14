@@ -29,8 +29,8 @@
 #  Ideas taken from mtiwidgets' mtipanemgr.itk (Brian S. Griffin).
 # ----------------------------------------------------------------------
 
-package require Tcl 8.6
-package require Tk 8.6
+package require Tcl 8.6-
+package require Tk 8.6-
 
 namespace eval ::dock {
     variable version 2.0
