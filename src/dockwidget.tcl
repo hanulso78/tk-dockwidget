@@ -37,6 +37,10 @@ namespace eval ::dock {
     variable dragThreshold 6
     variable areas {left right top bottom}
     variable initialized 0
+    # title bar icon scale: auto (from tk scaling) or a number such as 1.5
+    variable iconscale auto
+    # length of the animations of the "animated" dock option, in ms
+    variable animtime 150
     namespace eval hull {}
 }
 
@@ -66,7 +70,62 @@ proc ::dock::titleimage {which color} {
     if {$which ni {close float}} {
         return -code error "bad image \"$which\": must be close or float"
     }
-    image create bitmap -foreground $color -data $::dock::bitmap($which)
+    image create bitmap -foreground $color -data [_iconData $which]
+}
+
+# Scale factor of the title bar icons: ::dock::iconscale, or with "auto"
+# [tk scaling] relative to 96 dpi, in quarter steps (1, 1.25, 1.5, 2 ...).
+proc ::dock::iconScale {} {
+    variable iconscale
+    if {[string is double -strict $iconscale] && $iconscale > 0} {return $iconscale}
+    set f [expr {round([tk scaling] / (96 / 72.0) * 4) / 4.0}]
+    expr {max(1.0, $f)}
+}
+
+# XBM data of a title bar icon at the current icon scale.  At scale 1 the
+# hand made bitmaps above are used; larger icons are drawn again at their
+# size so that the strokes stay even.
+proc ::dock::_iconData {which} {
+    set f [iconScale]
+    if {$f == 1} {return $::dock::bitmap($which)}
+    set n [expr {int(round(10 * $f))}]
+    set t [expr {max(1, int(round($f)))}]
+    set px {}
+    for {set y 0} {$y < $n} {incr y} {
+        for {set x 0} {$x < $n} {incr x} {
+            set on 0
+            if {$which eq "close"} {
+                # two diagonals, about 2 pixels thick at scale 1
+                set m [expr {round($f)}]
+                if {$x >= $m && $x < $n - $m && $y >= $m && $y < $n - $m} {
+                    set c [expr {($n - 1) / 2.0}]
+                    set r [expr {0.8 * $f}]
+                    set on [expr {abs(($x - $c) - ($y - $c)) / sqrt(2) <= $r
+                               || abs(($x - $c) + ($y - $c)) / sqrt(2) <= $r}]
+                }
+            } else {
+                # a window (thick top edge) in front of another one
+                set fx [expr {int(round(6.4 * $f))}]  ;# front: 0..fx
+                set fy [expr {int(round(3 * $f))}]    ;#        fy..n-1
+                set bx [expr {int(round(3 * $f))}]    ;# back:  bx..n-1
+                set by [expr {int(round(6.4 * $f))}]  ;#        0..by
+                if {$x <= $fx && $y >= $fy} {
+                    set on [expr {$x < $t || $x > $fx - $t || $y < $fy + 2 * $t || $y > $n - 1 - $t}]
+                } elseif {$x >= $bx && $y <= $by} {
+                    set on [expr {$x < $bx + $t || $x > $n - 1 - $t || $y < $t || $y > $by - $t}]
+                }
+            }
+            if {$on} {lappend px $x $y}
+        }
+    }
+    set bpr [expr {($n + 7) / 8}]
+    set bytes [lrepeat [expr {$bpr * $n}] 0]
+    foreach {x y} $px {
+        set i [expr {$y * $bpr + $x / 8}]
+        lset bytes $i [expr {[lindex $bytes $i] | (1 << ($x % 8))}]
+    }
+    set hex [join [lmap b $bytes {format 0x%02x $b}] ,]
+    return "#define i_width $n\n#define i_height $n\nstatic unsigned char i_bits\[\] = {\n$hex};"
 }
 
 proc ::dock::_init {} {
@@ -74,8 +133,8 @@ proc ::dock::_init {} {
     if {$initialized} return
     set initialized 1
 
-    image create bitmap dock::close -foreground #303030 -data $::dock::bitmap(close)
-    image create bitmap dock::float -foreground #303030 -data $::dock::bitmap(float)
+    image create bitmap dock::close -foreground #303030 -data [_iconData close]
+    image create bitmap dock::float -foreground #303030 -data [_iconData float]
 
     # Destroy hook shared by all megawidgets
     bind ::dock::Destroy <Destroy> {::dock::_destroyed %W}
@@ -360,17 +419,34 @@ proc ::dock::_borderEvent {ev w x y X Y} {
 }
 
 proc ::dock::_tabEvent {ev nb x y X Y s} {
+    # a docked tab group is a child of the main window; the tab strip of a
+    # floating group is a child of a dock widget
     set mw [winfo parent $nb]
+    if {[_isDock $mw]} {set mw [winfo parent $mw]}
     if {![_isMain $mw]} return
     switch -- $ev {
         press {
             set i [$nb identify tab $x $y]
             if {$i eq ""} return
+            if {[info exists ::dock::gtab($nb)]} {
+                # tabs of a floating group: a click (no drag) selects the
+                # tab on release; the notebook itself must not switch
+                set d [lindex $::dock::gtab($nb) $i]
+                ::$mw _dragPress $d $X $Y tab $nb
+                set ::dock::gpress [list $nb $d]
+                return -code break
+            }
             ::$mw _dragPress [lindex [$nb tabs] $i] $X $Y tab $nb
         }
         cancel  {::$mw _dragCancel}
         motion  {::$mw _dragMotion $X $Y $s}
-        release {::$mw _dragRelease $X $Y $s}
+        release {
+            set click [expr {[info exists ::dock::gpress] && [lindex $::dock::gpress 0] eq $nb
+                             && ![::$mw _dragStarted]}]
+            ::$mw _dragRelease $X $Y $s
+            if {$click} {::$mw _groupSelect [lindex $::dock::gpress 1]}
+            unset -nocomplain ::dock::gpress
+        }
         menu    {tk_popup [::$mw createpopupmenu] $X $Y}
     }
 }
@@ -512,7 +588,7 @@ oo::class create ::dock::DockWidget {
     superclass ::dock::Megawidget
     variable W Hull Opt Spec Destroying \
         Main Floating Hidden Widget FloatGeom ViewVar TB Content \
-        Resize Move SaveMgr Self TitleButtons
+        Resize Move SaveMgr Self TitleButtons GroupBar
 
     constructor {path args} {
         my _setup $path {
@@ -534,6 +610,7 @@ oo::class create ::dock::DockWidget {
         set Resize {}
         set Move {}
         set TitleButtons {}
+        set GroupBar ""
         set SaveMgr {}
         set ViewVar ::dock::view($W)
         set $ViewVar 1
@@ -545,7 +622,7 @@ oo::class create ::dock::DockWidget {
         set TB [frame $W.__title -borderwidth 0 -highlightthickness 0 -background $tbg]
         label $TB.text -anchor w -padx 4 -pady 2 -borderwidth 0 -background $tbg
         canvas $TB.vtext -background $tbg -highlightthickness 0 -borderwidth 0 \
-            -width 18 -height 20
+            -width [expr {max(18, [font metrics TkDefaultFont -linespace] + 4)}] -height 20
         $TB.vtext create text 0 0 -angle 90 -anchor w -tags t -font TkDefaultFont
         bind $TB.vtext <Configure> {::dock::_placeVText %W}
         ::dock::_flatButton $TB.float dock::float [list $Self _floatClicked]
@@ -647,6 +724,10 @@ oo::class create ::dock::DockWidget {
             } else {
                 pack $TB.text -side left -fill x -expand 1
             }
+        }
+        # tabs of a floating group (see MainWindow _groupStrips)
+        if {$GroupBar ne "" && [winfo exists $GroupBar]} {
+            pack $GroupBar -in $W -side bottom -fill x
         }
         if {$vertical} {
             pack $bar -in $W -side left -fill y
@@ -831,6 +912,8 @@ oo::class create ::dock::DockWidget {
     method raise {} {
         if {$Hidden} {my show}
         if {$Floating} {
+            # a dock in a floating group is shown by selecting its tab
+            if {[::dock::_isMain $Main]} {::$Main _groupSelect $W}
             raise $W
         } elseif {[::dock::_isMain $Main]} {
             ::$Main _raiseDock $W
@@ -861,6 +944,11 @@ oo::class create ::dock::DockWidget {
         if {$m ne $old && $m ne "" && ![llength $Opt(-titlecommand)]} {my _titleCallback layout}
     }
     method _refreshTitle {} {my _layout}
+    # the tab strip of a floating group ("" for none), packed by _layout
+    method _setGroupBar {w} {
+        set GroupBar $w
+        my _layout
+    }
     method _locationChanged {} {my _titleCallback location}
 
     method _setHidden {flag} {
@@ -1068,7 +1156,8 @@ oo::class create ::dock::DockWidget {
         }
     }
 
-    export _setMain _setHidden _toToplevel _toChild _titleEvent _border _refreshTitle _locationChanged
+    export _setMain _setHidden _toToplevel _toChild _titleEvent _border _refreshTitle _locationChanged \
+        _setGroupBar
 }
 
 # ======================================================================
@@ -1107,7 +1196,8 @@ oo::class create ::dock::MainWindow {
     variable W Hull Opt Spec Destroying \
         Self Central Docks Area Node Size NodeSeq WSeq \
         LeafWidget KeyWidget BuiltWidgets Corner TabPos Drag \
-        DockSize LastArea Loc PendingId Frozen ExtraOf Sashes
+        DockSize LastArea Loc PendingId Frozen ExtraOf Sashes \
+        Groups GSeq Anim Strips Dead
 
     constructor {path args} {
         my _setup $path {
@@ -1144,6 +1234,11 @@ oo::class create ::dock::MainWindow {
         set ExtraOf {}
         set Sashes {}
         set Frozen 0
+        set Groups {}
+        set GSeq 0
+        set Anim {}
+        set Strips {}
+        set Dead {}
         $Hull configure -borderwidth 0 -highlightthickness 0
         my configure {*}$args
         set Opt(-dockoptions) [::dock::_normDockOptions $Opt(-dockoptions)]
@@ -1153,6 +1248,7 @@ oo::class create ::dock::MainWindow {
     destructor {
         set Destroying 1
         if {$PendingId ne ""} {after cancel $PendingId}
+        foreach k {preview land} {if {[dict exists $Anim $k]} {after cancel [dict get $Anim $k]}}
         foreach d $Docks {
             if {[::dock::_isDock $d]} {catch {::$d _setMain ""}}
         }
@@ -1233,6 +1329,7 @@ oo::class create ::dock::MainWindow {
         my _snapshotSizes
         my _register $dock
         my _detach $dock
+        my _groupRemove $dock
         if {[$dock isfloating]} {$dock _toChild}
         my _addToArea $area $dock $orient 1
         my _rebuild
@@ -1293,6 +1390,7 @@ oo::class create ::dock::MainWindow {
         my _checkDock $dock
         if {$dock ni $Docks} return
         my _snapshotSizes
+        my _groupRemove $dock
         my _detach $dock
         $dock _setHidden 1
         my _rebuild
@@ -1304,6 +1402,7 @@ oo::class create ::dock::MainWindow {
         my _checkDock $dock
         if {[my _leafOf $dock] eq ""} {return 0}
         my _snapshotSizes
+        my _groupRemove $dock
         if {[$dock isfloating]} {$dock _toChild}
         $dock _setHidden 0
         my _rebuild
@@ -1408,12 +1507,18 @@ oo::class create ::dock::MainWindow {
         set docks {}
         foreach d [my dockwidgets] {
             set e [dict create floating [$d isfloating] visible [$d isvisible]]
-            if {[$d isfloating]} {dict set e geometry [wm geometry $d]}
+            if {[$d isfloating]} {dict set e geometry [wm geometry [my _groupShown $d]]}
             dict set docks [$d cget -name] $e
+        }
+        # floating groups: {names current}
+        set groups {}
+        dict for {g e} $Groups {
+            lappend groups [list [lmap d [dict get $e docks] {$d cget -name}] \
+                                [[dict get $e current] cget -name]]
         }
         dict create format dockwidget-1 version $version \
             corners [array get Corner] tabpos [array get TabPos] \
-            areas $areas docks $docks
+            areas $areas docks $docks groups $groups
     }
 
     # Qt: restoreState(state, version).  Returns 1 on success.
@@ -1425,6 +1530,7 @@ oo::class create ::dock::MainWindow {
             dict set byName [$d cget -name] $d
             set prev($d) [my dockwidgetarea $d]
         }
+        foreach g [dict keys $Groups] {my _groupDissolve $g 1}
         my _teardown
         array unset Node
         array unset Size
@@ -1454,6 +1560,22 @@ oo::class create ::dock::MainWindow {
                     if {$a eq ""} {set a [my _fallbackArea $d]}
                     my _addToArea $a $d [my _natural $a] 1
                 }
+            }
+        }
+        if {[dict exists $state groups]} {
+            foreach grp [dict get $state groups] {
+                lassign $grp names cur
+                set ds {}
+                foreach n $names {
+                    if {[dict exists $byName $n]} {
+                        set d [dict get $byName $n]
+                        if {[$d isfloating] && [$d isvisible]} {lappend ds $d}
+                    }
+                }
+                if {[llength $ds] < 2} continue
+                set c [expr {[dict exists $byName $cur] ? [dict get $byName $cur] : ""}]
+                if {$c ni $ds} {set c [lindex $ds 0]}
+                my _groupJoin $ds $c
             }
         }
         my _build
@@ -2208,6 +2330,7 @@ oo::class create ::dock::MainWindow {
         set i [lsearch -exact $Docks $dock]
         if {$i < 0} return
         set Docks [lreplace $Docks $i $i]
+        my _groupRemove $dock
         my _detach $dock
         unset -nocomplain DockSize($dock) LastArea($dock) Loc($dock)
         if {[dict size $Drag] && [dict get $Drag dock] eq $dock} {my _dragCancel}
@@ -2233,6 +2356,7 @@ oo::class create ::dock::MainWindow {
     method _redockDock {dock} {
         if {![$dock isfloating]} return
         my _snapshotSizes
+        my _groupRemove $dock
         $dock _toChild
         if {[my _leafOf $dock] eq ""} {
             set a [my _fallbackArea $dock]
@@ -2242,6 +2366,7 @@ oo::class create ::dock::MainWindow {
     }
 
     method _dockVisibilityChanged {dock} {
+        if {![$dock isvisible]} {my _groupRemove $dock}
         if {[$dock isfloating]} return
         my _snapshotSizes
         if {[$dock isvisible] && [my _leafOf $dock] eq ""} {
@@ -2252,6 +2377,8 @@ oo::class create ::dock::MainWindow {
     }
 
     method _dockTitleChanged {dock} {
+        set g [my _groupOf $dock]
+        if {$g ne ""} {my _groupStrips $g}
         foreach w $BuiltWidgets {
             if {[winfo exists $w] && [winfo class $w] eq "TNotebook" && $dock in [$w tabs]} {
                 $w tab $dock -text [$dock cget -title]
@@ -2283,15 +2410,203 @@ oo::class create ::dock::MainWindow {
     }
 
     # ==================================================================
+    #  Floating groups (dock option groupeddragging)
+    #
+    #  A Tk window cannot be moved into another toplevel, so the docks of
+    #  a group stay separate floating windows.  They share one geometry,
+    #  only the current one is shown, and each of them shows a strip with
+    #  the tabs of the whole group (the strip is a child of the dock).
+    # ==================================================================
+
+    method _groupOf {dock} {
+        dict for {g e} $Groups {
+            if {$dock in [dict get $e docks]} {return $g}
+        }
+        return ""
+    }
+
+    # The window that is shown for a floating dock: itself, or the current
+    # dock of its group
+    method _groupShown {dock} {
+        set g [my _groupOf $dock]
+        expr {$g eq "" ? $dock : [dict get $Groups $g current]}
+    }
+
+    # Put floating docks into one group, with current in front.  Groups
+    # the docks are already in are merged; the group takes the place of
+    # the window shown for the first dock.
+    method _groupJoin {docks current} {
+        set geom [wm geometry [my _groupShown [lindex $docks 0]]]
+        set all {}
+        foreach d $docks {
+            set g [my _groupOf $d]
+            set ms [expr {$g eq "" ? [list $d] : [dict get $Groups $g docks]}]
+            if {$g ne ""} {my _groupDissolve $g}
+            foreach m $ms {if {$m ni $all} {lappend all $m}}
+        }
+        if {[llength $all] < 2} return
+        set g g[incr GSeq]
+        dict set Groups $g [dict create docks $all current $current]
+        foreach d $all {
+            wm geometry $d $geom
+            if {$d ne $current} {wm withdraw $d}
+        }
+        if {[$current isvisible]} {wm deiconify $current; raise $current}
+        my _groupStrips $g
+        return $g
+    }
+
+    # Tab strips of a group, rebuilt in every member
+    method _groupStrips {g} {
+        set docks [dict get $Groups $g docks]
+        set cur [dict get $Groups $g current]
+        foreach d $docks {
+            my _killStrip $d
+            set s $d.__gtabs[incr GSeq]
+            dict set Strips $d $s
+            ttk::notebook $s -style [::dock::_nbStyle s] -takefocus 0
+            set i 0
+            foreach x $docks {
+                $s add [frame $s.p[incr i] -width 1 -height 1] -text [$x cget -title]
+            }
+            set ::dock::gtab($s) $docks
+            bind $s <Destroy> {unset -nocomplain ::dock::gtab(%W)}
+            $s select [lsearch -exact $docks $cur]
+            bindtags $s [linsert [bindtags $s] 1 ::dock::Tabs]
+            ::$d _setGroupBar $s
+        }
+    }
+
+    # Remove the tab strip of dock.  The strip a tab drag started from
+    # still gets the mouse events of that drag: it is only unpacked, and
+    # destroyed when the drag is over (see _dragEnd).
+    method _killStrip {dock} {
+        if {![dict exists $Strips $dock]} return
+        set s [dict get $Strips $dock]
+        dict unset Strips $dock
+        if {![winfo exists $s]} return
+        if {[dict size $Drag] && [dict get $Drag srcw] eq $s} {
+            pack forget $s
+            lappend Dead $s
+        } else {
+            destroy $s
+        }
+    }
+    method _dragEnd {} {
+        if {[llength $Dead]} {
+            after idle [list destroy {*}$Dead]
+            set Dead {}
+        }
+    }
+
+    # Show dock in front of its group (when it is in one)
+    method _groupSelect {dock} {
+        set g [my _groupOf $dock]
+        if {$g eq ""} return
+        set old [dict get $Groups $g current]
+        if {$old ne $dock} {
+            wm geometry $dock [wm geometry $old]
+            dict set Groups $g current $dock
+            if {[$dock isvisible]} {wm deiconify $dock}
+            wm withdraw $old
+        }
+        raise $dock
+        set docks [dict get $Groups $g docks]
+        foreach d $docks {
+            if {[dict exists $Strips $d]} {[dict get $Strips $d] select [lsearch -exact $docks $dock]}
+        }
+    }
+
+    # Take dock out of its group.  It keeps its window (shown or not as it
+    # is); when it was in front, the next one takes its place.
+    method _groupRemove {dock} {
+        set g [my _groupOf $dock]
+        if {$g eq ""} return
+        set docks [dict get $Groups $g docks]
+        set rest [lsearch -all -inline -not -exact $docks $dock]
+        set wasCur [expr {[dict get $Groups $g current] eq $dock}]
+        if {[winfo exists $dock]} {
+            catch {::$dock _setGroupBar ""}
+            my _killStrip $dock
+        }
+        set next [lindex $rest 0]
+        if {$wasCur && [winfo exists $dock]} {
+            wm geometry $next [wm geometry $dock]
+        }
+        if {[llength $rest] < 2} {
+            my _groupDissolve $g
+        } else {
+            dict set Groups $g docks $rest
+            if {$wasCur} {dict set Groups $g current $next}
+            my _groupStrips $g
+        }
+        if {$wasCur && [$next isvisible]} {wm deiconify $next; raise $next}
+    }
+
+    # End a group: every member keeps its window, without tabs.  show 1
+    # shows the windows of the visible members that were behind.
+    method _groupDissolve {g {show 0}} {
+        if {![dict exists $Groups $g]} return
+        set docks [dict get $Groups $g docks]
+        dict unset Groups $g
+        foreach d $docks {
+            if {![winfo exists $d]} continue
+            catch {::$d _setGroupBar ""}
+            my _killStrip $d
+            if {$show && [$d isvisible] && [$d isfloating]} {wm deiconify $d}
+        }
+    }
+
+    # Dock a whole group at target: the front dock goes there, the others
+    # become tabs next to it
+    method _dropGroup {g target} {
+        set docks [dict get $Groups $g docks]
+        set cur [dict get $Groups $g current]
+        my _groupDissolve $g
+        my _dropDock $cur $target
+        set leaf [my _leafOf $cur]
+        if {$leaf eq ""} return
+        foreach d $docks {
+            if {$d eq $cur} continue
+            if {[$d isfloating]} {$d _toChild}
+            if {![$d isvisible]} {$d _setHidden 0}
+            my _detach $d
+            set leaf [my _leafOf $cur]
+            my _tabInto $leaf $d end
+        }
+        dict set Node($leaf) current $cur
+        my _rebuild
+    }
+
+    # Drop on a floating dock: make a group with it (or join its group).
+    # grp is the group being dragged along with dock, if any.
+    method _dropFloating {dock target {grp ""}} {
+        set t [dict get $target dock]
+        set docks [list $dock]
+        if {$grp ne "" && [dict exists $Groups $grp]} {
+            set docks [dict get $Groups $grp docks]
+        }
+        if {![$dock isfloating]} {my _floatDock $dock [wm geometry [my _groupShown $t]]}
+        if {![$dock isvisible]} {$dock _setHidden 0}
+        my _groupJoin [list $t {*}$docks] $dock
+    }
+
+    # ==================================================================
     #  Drag & drop
     # ==================================================================
 
     # src is "title" or "tab"; srcw is the widget that got the button press
     # (it receives the keyboard focus during the drag so Escape cancels).
     method _dragPress {dock X Y src {srcw ""}} {
+        # a dropped dock is still gliding into place
+        if {[dict exists $Anim land]} return
         set Drag [dict create dock $dock x0 $X y0 $Y started 0 src $src \
                       srcw $srcw target {} live 0]
-        if {$src eq "tab" && ![$dock isfloating]} {
+        # the title bar of a dock in a floating group moves the whole group,
+        # a tab only that dock
+        set g [my _groupOf $dock]
+        if {$g ne "" && $src eq "title"} {dict set Drag group $g}
+        if {$src eq "tab" && (![$dock isfloating] || $g ne "")} {
             dict set Drag offx 40
             dict set Drag offy 10
         } else {
@@ -2302,6 +2617,7 @@ oo::class create ::dock::MainWindow {
 
     method _dragCancel {} {
         my _hidePreview
+        after idle [list $Self _dragEnd]
         if {[dict size $Drag] && [dict get $Drag started] && [dict exists $Drag needRebuild]} {
             # live drag of a docked widget: put it back where it was
             set dock [dict get $Drag dock]
@@ -2326,6 +2642,13 @@ oo::class create ::dock::MainWindow {
             dict set Drag started 1
             dict set Drag canDock [$dock hasfeature movable]
             if {$floating} {
+                if {[dict get $Drag src] eq "tab" && [my _groupOf $dock] ne ""} {
+                    # a tab dragged out of a floating group
+                    my _groupRemove $dock
+                    wm geometry $dock +[expr {$X - [dict get $Drag offx]}]+[expr {$Y - [dict get $Drag offy]}]
+                    wm deiconify $dock
+                    raise $dock
+                }
                 dict set Drag live 1
             } elseif {$Opt(-dragmode) eq "live" && [$dock hasfeature floatable]} {
                 # Qt behaviour: undock immediately and let it follow the mouse
@@ -2375,13 +2698,22 @@ oo::class create ::dock::MainWindow {
         if {![dict size $Drag]} return
         set d $Drag
         set Drag {}
+        my _dragEnd
         my _hidePreview
         if {![dict get $d started]} {set Frozen 0; return}
         set dock [dict get $d dock]
         if {![winfo exists $dock]} {set Frozen 0; my _rebuild; return}
         set target [dict get $d target]
+        set grp [expr {[dict exists $d group] ? [dict get $d group] : ""}]
         if {[dict size $target]} {
-            my _dropDock $dock $target
+            if {[dict get $d live] && [my _opt animated] && $::dock::animtime > 0} {
+                # let the window glide into its new place first
+                my _glide land $dock [dict get $target rect] \
+                    [list $Self _finishDrop $dock $target $grp]
+                return
+            }
+            my _finishDrop $dock $target $grp
+            return
         } elseif {[dict get $d live]} {
             if {[dict exists $d needRebuild]} {my _rebuild}
         } elseif {[$dock hasfeature floatable]} {
@@ -2392,8 +2724,52 @@ oo::class create ::dock::MainWindow {
         set Frozen 0
     }
 
+    method _dragStarted {} {
+        expr {[dict size $Drag] && [dict get $Drag started]}
+    }
+
+    method _finishDrop {dock target grp} {
+        dict unset Anim land
+        if {[winfo exists $dock]} {
+            if {[dict get $target kind] eq "float"} {
+                my _dropFloating $dock $target $grp
+            } elseif {$grp ne "" && [dict exists $Groups $grp]} {
+                my _dropGroup $grp $target
+            } else {
+                my _dropDock $dock $target
+            }
+        } else {
+            my _rebuild
+        }
+        set Frozen 0
+    }
+
+    # Move toplevel win to rect "to" (root coordinates) in ::dock::animtime
+    # ms, then evaluate done
+    method _glide {key win to done} {
+        set n [expr {max(1, $::dock::animtime / 15)}]
+        lassign $to x2 y2 x3 y3
+        set from [list [winfo rootx $win] [winfo rooty $win] [winfo width $win] [winfo height $win]]
+        set to [list $x2 $y2 [expr {max(1, $x3 - $x2)}] [expr {max(1, $y3 - $y2)}]]
+        my _glideStep $key $win $from $to 1 $n $done
+    }
+    method _glideStep {key win from to k n done} {
+        dict unset Anim $key
+        if {![winfo exists $win]} {uplevel #0 $done; return}
+        set f [expr {1 - (1 - double($k) / $n) ** 2}]
+        set g [lmap a $from b $to {expr {round($a + ($b - $a) * $f)}}]
+        catch {wm geometry $win [format %dx%d+%d+%d {*}[lrange $g 2 3] {*}[lrange $g 0 1]]}
+        if {$k >= $n} {
+            update idletasks
+            uplevel #0 $done
+            return
+        }
+        dict set Anim $key [after 15 [list $Self _glideStep $key $win $from $to [incr k] $n $done]]
+    }
+
     method _dropDock {dock target} {
         my _snapshotSizes
+        my _groupRemove $dock
         if {[$dock isfloating]} {$dock _toChild}
         if {![$dock isvisible]} {$dock _setHidden 0}
         my _detach $dock
@@ -2428,8 +2804,24 @@ oo::class create ::dock::MainWindow {
     #   kind area  area A where end   rect R   (empty area, 80px edge band)
     #   kind tab   leaf ID index I    rect R
     #   kind split leaf ID side S     rect R
+    #   kind float dock D              rect R   (groupeddragging)
     # or an empty dict.
     method _hitTest {dock X Y} {
+        # 0. Over another floating window (groupeddragging): tab with it
+        if {[my _opt groupeddragging] && [$dock hasfeature floatable]} {
+            set skip [list $dock]
+            if {[dict size $Drag] && [dict get $Drag dock] eq $dock && [dict exists $Drag group]} {
+                set skip [dict get $Groups [dict get $Drag group] docks]
+            }
+            foreach d $Docks {
+                if {$d in $skip || ![winfo exists $d] || ![$d isfloating]
+                    || ![$d isvisible] || ![winfo ismapped $d]} continue
+                set r [::dock::_rect $d]
+                if {[::dock::_inRect $X $Y $r]} {
+                    return [dict create kind float dock $d rect $r]
+                }
+            }
+        }
         if {![winfo ismapped $W]} {return {}}
         set mr [::dock::_rect $W]
         if {![::dock::_inRect $X $Y $mr]} {return {}}
@@ -2538,14 +2930,55 @@ oo::class create ::dock::MainWindow {
             catch {wm attributes $p -topmost 1}
             catch {wm attributes $p -alpha 0.35}
         }
-        lassign $r x1 y1 x2 y2
-        wm geometry $p [format %dx%d+%d+%d [expr {max(1, $x2 - $x1)}] \
-                            [expr {max(1, $y2 - $y1)}] $x1 $y1]
+        # "animated": an already shown preview glides to the new place
+        if {[my _opt animated] && $::dock::animtime > 0 && [wm state $p] eq "normal"} {
+            dict set Anim previewTo $r
+            if {![dict exists $Anim preview]} {my _previewStep}
+            return
+        }
+        dict unset Anim previewTo
+        my _previewPlace $r
         if {[wm state $p] ne "normal"} {wm deiconify $p}
         raise $p
     }
 
+    method _previewPlace {r} {
+        lassign $r x1 y1 x2 y2
+        wm geometry $W.__preview [format %dx%d+%d+%d [expr {max(1, $x2 - $x1)}] \
+                                      [expr {max(1, $y2 - $y1)}] $x1 $y1]
+    }
+
+    # one step of the preview glide: a part of the way that is left, so a
+    # new target in between is followed smoothly
+    method _previewStep {} {
+        dict unset Anim preview
+        set p $W.__preview
+        if {![winfo exists $p] || ![dict exists $Anim previewTo]} return
+        set to [dict get $Anim previewTo]
+        if {![regexp {^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$} [wm geometry $p] -> w h x y]} {
+            my _previewPlace $to
+            return
+        }
+        set cur [list $x $y [expr {$x + $w}] [expr {$y + $h}]]
+        # about 45% of the rest per 15 ms: there in about animtime
+        set k [expr {min(0.9, 15.0 * 3 / $::dock::animtime)}]
+        set done 1
+        set nxt [lmap a $cur b $to {
+            set v [expr {round($a + ($b - $a) * $k)}]
+            if {abs($b - $v) <= 1} {set v $b} else {set done 0}
+            set v
+        }]
+        my _previewPlace $nxt
+        raise $p
+        if {!$done} {
+            dict set Anim preview [after 15 [list $Self _previewStep]]
+        }
+    }
+
     method _hidePreview {} {
+        if {[dict exists $Anim preview]} {after cancel [dict get $Anim preview]}
+        dict unset Anim preview
+        dict unset Anim previewTo
         if {[winfo exists $W.__preview]} {wm withdraw $W.__preview}
     }
 
@@ -2554,7 +2987,7 @@ oo::class create ::dock::MainWindow {
 
     export _unregister _floatDock _redockDock _dockVisibilityChanged \
         _dockTitleChanged _raiseDock _dragPress _dragMotion _dragRelease \
-        _dragCancel
+        _dragCancel _dragStarted _groupSelect
 }
 
 package provide dockwidget $::dock::version

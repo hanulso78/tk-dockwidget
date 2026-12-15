@@ -18,7 +18,7 @@ wm geometry . 1100x720
 # ----------------------------------------------------------------------
 #  Main window
 # ----------------------------------------------------------------------
-set mw [dock::mainwindow .mw -dockoptions {allowtabbed allownested animated}]
+set mw [dock::mainwindow .mw -dockoptions {allowtabbed allownested animated groupeddragging}]
 ttk::label .status -anchor w -relief sunken -padding {4 1}
 pack .status -side bottom -fill x
 pack $mw -side top -fill both -expand 1
@@ -175,7 +175,9 @@ menu .menu.opt -tearoff 0
 foreach {o label} {allownested "Allow nested docks"
                    allowtabbed "Allow tabbed docks"
                    forcetabbed "Force tabbed docks"
-                   verticaltabs "Vertical tabs (left/right)"} {
+                   verticaltabs "Vertical tabs (left/right)"
+                   groupeddragging "Grouped dragging (tab floating windows together)"
+                   animated "Animated"} {
     set ::opt($o) [expr {$o in [.mw cget -dockoptions]}]
     .menu.opt add checkbutton -label $label -variable ::opt($o) -command applyOptions
 }

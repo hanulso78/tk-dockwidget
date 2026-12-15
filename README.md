@@ -35,6 +35,8 @@ dock::dockwidget .mw.prj -title Project
 | Dragging a title bar: the drop position is previewed | A floating dock (`-floatstyle custom`) |
 | ![Classic style](screenshots/classic.png) | ![Custom title bars](screenshots/custom.png) |
 | A classic look, made with callbacks only | Title bar and splitter callbacks |
+| ![Floating group](screenshots/group.png) | |
+| Two floating docks tabbed together (`groupeddragging`) | |
 
 ## User interaction
 
@@ -51,6 +53,9 @@ dock::dockwidget .mw.prj -title Project
 | Esc (while dragging) | Cancel and go back |
 | Right-click a title bar or tab | Show/hide menu for all docks (Qt `createPopupMenu`) |
 | Drag the floating window border | Resize (with `-floatstyle custom`) |
+| Drop on another floating dock (with `groupeddragging`) | The two become one floating window with tabs at the bottom |
+| Drag the title bar of a floating group | Moves the whole group; dropped on the main window, all its docks are docked as tabs |
+| Click or drag a tab of a floating group | Shows that dock, or takes only that dock out of the group |
 
 A floating or hidden dock leaves a placeholder in the layout, so when it is docked again or shown it goes back
 to its old place and size. While it is away its neighbours cover its place, so the dock area and the central widget keep their size (as in Qt).
@@ -58,13 +63,19 @@ to its old place and size. While it is away its neighbours cover its place, so t
 Drop targets follow Qt's rules. When `allownested` is off,
 edge drops only happen in the split direction (the area's natural direction).
 
+With `animated` (on by default, as in Qt) the preview glides from one drop target to the next, and a dropped window glides into its place before it is docked.
+The length of these animations is `::dock::animtime` (ms, default 150; 0 turns them off).
+
+The title bar icons follow `tk scaling`: at 150% or 200% they are drawn at 15 or 20 pixels instead of 10.
+Set `::dock::iconscale` (default `auto`) to a number such as `1.5` before the first dock widget is created to choose the size yourself.
+
 ## API
 
 ### `dock::mainwindow path ?options?`
 
 | Option | Description |
 |---|---|
-| `-dockoptions` | Any of `allownested allowtabbed forcetabbed verticaltabs animated groupeddragging`. Default `{allowtabbed animated}`, as in Qt |
+| `-dockoptions` | Any of `allownested allowtabbed forcetabbed verticaltabs animated groupeddragging`. Default `{allowtabbed animated}`, as in Qt. `groupeddragging`: floating docks can be tabbed together. `animated`: drop preview and landing animations |
 | `-floatstyle` | `custom` (frameless window with its own title bar and border resizing; default) / `native` (OS tool window) |
 | `-dragmode` | `live` (Qt style, default) / `outline` (the dock stays put and only an outline moves until the drop) |
 | `-minsize`, `-sashwidth`, `-previewcolor` | Minimum pane size, splitter width, preview colour |
@@ -200,8 +211,9 @@ While a splitter is dragged, pending redraws are finished after each step before
 
 ## Known limitations
 
-- Toolbars, status bars and animation (`animated`) of the main window are not implemented. Their option values are accepted only.
-- Tabbing floating windows together (Qt `GroupedDragging`) is not supported.
+- Toolbars and status bars of the main window are not implemented.
+- A floating group holds tabs only; docks cannot be split side by side inside it. Its docks stay separate windows that share one place and size, and only the one in front is shown.
+- Only the dragged window is animated; docks already in place do not slide aside while dragging as they do in Qt.
 - Mixed corners: an area takes the full height only when both corners on one side belong to the same left/right area.
 - The translucent preview of `-floatstyle custom` is translucent only where `wm attributes -alpha` is supported (Windows, macOS, X11 with a compositor).
 
